@@ -32,6 +32,37 @@ const CAT_EMOJI = [
   [/pasta|nudel/, '🍝'], [/pizza/, '🍕'], [/fisch/, '🐟'], [/fleisch|braten/, '🥩'], [/vegan|vegetar|gemüse/, '🥦'],
 ];
 const catEmoji = c => (CAT_EMOJI.find(([re]) => re.test(fold(c))) || [0, '🍽️'])[1];
+// Ordnet fremde Kategorien (Webseiten, Textimport) den festen Kategorien zu. Reihenfolge zählt: spezielle Regeln zuerst.
+// Geprüft wird auf fold()-Text, also ohne Umlaute (ü→u, ö→o, ä→a, ß→ss).
+const CAT_RULES = [
+  [/grundrezept|basisrezept/, 'Grundrezept'],
+  [/getrank|drink|cocktail|smoothie|bowle|likor|punsch|limonade|shake/, 'Getränk'],
+  [/suppe|eintopf|bruhe|bouillon|ramen/, 'Suppe'],
+  [/salat/, 'Salat'],
+  [/sauce|sosse|\bdips?\b|dressing|pesto|aufstrich|chutney|marinade|relish/, 'Sauce & Dip'],
+  [/fruhstuck|brunch|musli|granola|porridge|breakfast/, 'Frühstück'],
+  [/vorspeise|antipast|tapas|appetizer|starter/, 'Vorspeise'],
+  [/flammkuchen|zwiebelkuchen|quiche|pizza|dampfnudel/, 'Hauptgericht'],
+  [/kuchen|torte|tarte|cheesecake|strudel/, 'Kuchen & Torten'],
+  [/brot|baguette|bagel|ciabatta|focaccia|zopf|sauerteig|naan|semmeln?\b|weckle|laugen/, 'Brot'],
+  [/geback|backen|backerei|backwaren|platzchen|keks|cookie|muffin|cupcake|brownie|waffel|krapfen|berliner|plunder|hornchen|croissant|lebkuchen|makrone/, 'Gebäck'],
+  [/dessert|nachtisch|nachspeise|\beis\b|eiscreme|pudding|mousse|susspeise|sorbet|tiramisu|kompott|creme/, 'Dessert'],
+  [/snack|fingerfood|knabber|imbiss|happchen|party/, 'Snack'],
+  [/beilage|side dish|knodel|kloss|klosse|spatzle|kartoffel|pommes|gratin/, 'Beilage'],
+  [/hauptgericht|hauptspeise|hauptgang|main|mittag|abendessen|fleisch|geflugel|fisch|meeresfrucht|pasta|nudel|auflauf|vegetar|vegan|curry|braten|schnitzel|burger|lasagne|risotto|gulasch/, 'Hauptgericht'],
+];
+// Liefert eine der festen Kategorien oder '' (nichts erkannt). hint = z. B. der Titel, falls die Kategorie selbst nichts hergibt.
+function canonCategory(c, hint = '') {
+  const t = String(c || '').trim();
+  const exact = CATEGORIES.find(k => fold(k) === fold(t));
+  if (exact) return exact;
+  for (const s of [t, hint]) {
+    if (!s) continue;
+    const hit = CAT_RULES.find(([re]) => re.test(fold(s)));
+    if (hit) return hit[1];
+  }
+  return '';
+}
 const DIFFS = ['einfach', 'mittel', 'schwer'];
 
 const state = {
@@ -459,6 +490,7 @@ function normalize(r) {
   o.favorite = !!o.favorite;
   o.images = Array.isArray(o.images) ? o.images.filter(f => typeof f === 'string') : [];
   if (!o.servingsUnit) o.servingsUnit = 'Portionen';
+  if (o.category) o.category = canonCategory(o.category) || o.category;   // "Brote & Brötchen", "backen" … → feste Kategorie
   return o;
 }
 
@@ -1037,7 +1069,7 @@ function moreDialog(r, v) {
 function renderEditor(r) {
   const e = normalize(r);
   const isNew = !e.id;
-  const cats = uniq([...CATEGORIES, ...allCategories()]);
+  const cats = e.category && !CATEGORIES.includes(e.category) ? [...CATEGORIES, e.category] : CATEGORIES;
   const val = s => esc(s ?? '');
   app.innerHTML = `
     <a class="back" href="${isNew ? '#/' : '#/r/' + encodeURIComponent(e.id)}">${icon('back')} ${isNew ? 'Abbrechen' : 'Zurück zum Rezept'}</a>
@@ -1049,8 +1081,7 @@ function renderEditor(r) {
         <label class="field"><span>Titel *</span><input type="text" name="title" required value="${val(e.title)}" placeholder="z. B. Omas Apfelkuchen"></label>
         <label class="field"><span>Kurzbeschreibung</span><textarea name="description" rows="2" placeholder="Was macht das Rezept aus?">${val(e.description)}</textarea></label>
         <div class="grid2">
-          <label class="field"><span>Kategorie</span><input type="text" name="category" list="catList" value="${val(e.category)}" placeholder="z. B. Hauptgericht">
-            <datalist id="catList">${cats.map(c => `<option value="${esc(c)}">`).join('')}</datalist></label>
+          <label class="field"><span>Kategorie</span><select name="category"><option value="">–</option>${cats.map(c => `<option ${e.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
           <label class="field"><span>Schwierigkeit</span><select name="difficulty"><option value="">–</option>${DIFFS.map(d => `<option ${e.difficulty === d ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
           <label class="field"><span>Bewertung</span><select name="rating">${[0, 1, 2, 3, 4, 5].map(n => `<option value="${n}" ${e.rating === n ? 'selected' : ''}>${n ? '★'.repeat(n) : '–'}</option>`).join('')}</select></label>
           <label class="field" style="align-self:end"><span class="check"><input type="checkbox" name="favorite" ${e.favorite ? 'checked' : ''}> ♥ Favorit</span></label>
@@ -1506,9 +1537,12 @@ function fromSchema(s, pageUrl) {
   const heads = steps.filter(isSection);
   if (heads.length === 1 && steps[0] === heads[0]) steps.shift();   // einzelne Überschrift "Zubereitung" weglassen
   r.steps = steps.join('\n');
-  r.category = decodeHtml(first(s.recipeCategory) || '');
+  // Webseiten benennen Kategorien beliebig ("Brote & Brötchen", "Backen", "Dampfnudeln") → auf feste Kategorie abbilden;
+  // nur wenn gar nichts passt, bleibt die Kategorie leer und der Webseiten-Begriff wird Stichwort.
+  const siteCats = [].concat(s.recipeCategory || []).map(decodeHtml).filter(Boolean);
+  r.category = siteCats.map(c => canonCategory(c)).find(Boolean) || canonCategory('', r.title);
   const kw = s.keywords ? (Array.isArray(s.keywords) ? s.keywords : String(s.keywords).split(',')) : [];
-  r.tags = uniq([...[].concat(s.recipeCuisine || []), ...kw].map(decodeHtml).filter(t => t && t.length < 30)).slice(0, 12);
+  r.tags = uniq([...(r.category ? [] : siteCats), ...[].concat(s.recipeCuisine || []), ...kw].map(decodeHtml).filter(t => t && t.length < 30)).slice(0, 12);
   const img = ldResolve(first(ldResolve(s.image)));
   const imgSrc = typeof img === 'string' ? img : first(img?.url || img?.contentUrl);
   if (imgSrc) r._imageUrls = [new URL(imgSrc, pageUrl || location.href).href];
