@@ -38,6 +38,14 @@ Dafür brauchst du einen eigenen Schlüssel bei einem dieser Anbieter. Du trägs
 
 Der Schlüssel bleibt nur auf deinem Gerät und wird ausschließlich an den gewählten Anbieter geschickt. Leg beim Anbieter am besten ein monatliches Ausgabenlimit fest.
 
+## Rezepte von Instagram & Co.
+
+Instagram gibt den Text eines Beitrags nicht über den Link heraus. So kommt das Rezept trotzdem in die App:
+
+- **Langer Screenshot:** Beschreibung mit „mehr“ aufklappen, Screenshot machen und nach unten verlängern (Android: „Mehr erfassen“ / „Scroll-Aufnahme“). Dann **Importieren → 📷 Foto**. Lange Bilder zerlegt die App automatisch in lesbare Abschnitte.
+- **Text:** Beschreibung markieren und kopieren (am PC oder im Browser auf instagram.com), dann **Importieren → Text einfügen → „✨ Mit KI ordnen“**. Die KI entfernt Emojis, Hashtags und Werbung und gliedert das Rezept.
+- **Teilen (nur Android):** In der installierten App erscheint „Rezeptsammlung“ im Teilen-Menü – für Screenshots aus der Galerie und für markierten Text. Auf dem iPhone gibt es das nicht; dort den Knopf **„Aus Zwischenablage einfügen“** nehmen oder Screenshots über **📷 Foto → Aus Galerie** wählen.
+
 ## ⚠️ Sicherung nicht vergessen
 
 Deine Rezepte liegen **nur auf deinem Gerät**. Wird die App gelöscht, der Browser zurückgesetzt oder geht das Handy verloren, sind sie weg. Speichere deshalb regelmäßig unter **Mehr → Sicherung mit Bildern** eine Datei, z. B. in Google Drive, iCloud oder per Mail an dich selbst. Die App erinnert dich einmal im Monat daran.

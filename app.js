@@ -708,7 +708,10 @@ function route() {
       return r ? renderEditor(structuredClone(r)) : renderNotFound();
     }
     case 'new': { const d = state.draft || blankRecipe(); state.draft = null; return renderEditor(d); }
-    case 'import': if (id) state.importTab = id; return renderImport();
+    case 'import':
+      if (id === 'share') return receiveShared();
+      if (id) state.importTab = id;
+      return renderImport();
     case 'ai': return renderAi();
     case 'shopping': return renderShopping();
     case 'settings': return renderSettings();
@@ -1222,6 +1225,48 @@ function resizeImage(file, max = 1600, quality = .85) {
   });
 }
 
+// Foto für die KI vorbereiten. Lange Bildschirmfotos (Scroll-Screenshot, z. B. eine Instagram-Beschreibung) würden
+// beim Verkleinern unlesbar schmal – sie werden deshalb in leicht überlappende Streifen zerlegt, die die KI
+// wieder zusammensetzt. Liefert { parts: [data-URLs] } – bei normalen Fotos genau ein Teil.
+function photoParts(file, maxParts = 10) {
+  return new Promise((resolve, reject) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const w = img.naturalWidth, h = img.naturalHeight;
+      const jpeg = (sy, sh, cw, ch) => {
+        const c = document.createElement('canvas');
+        c.width = cw; c.height = ch;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, sy, w, sh, 0, 0, cw, ch);
+        return c.toDataURL('image/jpeg', .82);
+      };
+      if (h <= w * 2.2 || maxParts < 2) {   // normales Foto oder kein Platz mehr für Streifen
+        const s = Math.min(1, 2000 / Math.max(w, h));
+        return resolve({ parts: [jpeg(0, h, Math.round(w * s), Math.round(h * s))] });
+      }
+      const s = Math.min(1, 1100 / w);                 // Streifenbreite höchstens 1100 px
+      const W = Math.round(w * s), H = h * s;
+      let tile = Math.round(W * 1.4), overlap = Math.round(tile * .12);
+      let n = Math.ceil((H - overlap) / (tile - overlap));
+      if (n > maxParts) {                              // sehr lang: Streifen höher machen statt abzuschneiden
+        n = maxParts;
+        tile = Math.ceil((H + (n - 1) * overlap) / n);
+      }
+      const step = n > 1 ? (H - tile) / (n - 1) : 0;
+      const parts = [];
+      for (let i = 0; i < n; i++) {
+        const y = Math.round(i * step), th = Math.min(tile, Math.round(H - y));
+        parts.push(jpeg(y / s, th / s, W, th));
+      }
+      resolve({ parts, long: true });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Bildformat wird vom Browser nicht unterstützt.')); };
+    img.src = url;
+  });
+}
+
 // ================= Einkaufsliste =================
 
 let shopDraw = null;   // zeichnet die gerade offene Einkaufsliste neu (nach einem Abgleich)
@@ -1653,10 +1698,40 @@ function renderImport() {
   const body = $('#tabBody');
 
   if (tab === 'text') {
+    const problem = state.status?.ai;
     body.innerHTML = `<p class="hint" style="margin-top:0">Rezepttext einfügen – z. B. aus einem Chat mit Claude, einer E-Mail, einem Word-Dokument oder einer Webseite. Titel, Zutaten, Zubereitung, Portionen und Zeiten werden automatisch erkannt. Mehrere Rezepte durch eine Zeile mit <b>===</b> trennen.</p>
+      <p class="hint">Unordentlicher Text, z. B. die Beschreibung eines Instagram-Beitrags mit Emojis und Hashtags? Dann <b>„✨ Mit ${esc(aiName())} ordnen“</b> nehmen.</p>
       <textarea id="impText" rows="14" placeholder="# Spaghetti Carbonara&#10;&#10;Portionen: 2&#10;&#10;## Zutaten&#10;- 200 g Spaghetti&#10;- 100 g Guanciale&#10;…&#10;&#10;## Zubereitung&#10;1. Nudeln kochen …"></textarea>
-      <div class="btn-row" style="margin-top:12px"><button class="btn primary" id="impParse">Rezept erkennen</button></div>`;
-    $('#impParse').onclick = () => showImportResults(recipesFromAnyText($('#impText').value));
+      ${problem ? `<p class="status-bad">${esc(problem)}${LOCAL ? ' <a href="#/settings">Einrichten →</a>' : ''}</p>` : ''}
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn primary" id="impParse">Rezept erkennen</button>
+        <button class="btn" id="impAi" ${problem ? 'disabled' : ''}>✨ Mit ${esc(aiName())} ordnen</button>
+        ${navigator.clipboard?.readText ? `<button class="btn" id="impPaste">${icon('copy')} Aus Zwischenablage einfügen</button>` : ''}
+      </div>`;
+    const ta = $('#impText');
+    if (state.sharedText) { ta.value = state.sharedText; state.sharedText = ''; }
+    $('#impParse').onclick = () => { if (!onlyLink(ta.value)) showImportResults(recipesFromAnyText(ta.value)); };
+    if ($('#impPaste')) $('#impPaste').onclick = async () => {
+      try {
+        const t = await navigator.clipboard.readText();
+        if (!t.trim()) return toast('Die Zwischenablage ist leer', true);
+        ta.value = t; toast('Eingefügt');
+      } catch { toast('Kein Zugriff auf die Zwischenablage – bitte lange ins Feld tippen und „Einfügen“ wählen.', true); }
+    };
+    $('#impAi').onclick = async e => {
+      const text = ta.value.trim();
+      if (!text) return toast('Bitte zuerst Text einfügen', true);
+      if (onlyLink(text)) return;
+      e.target.disabled = true;
+      $('#importResults').innerHTML = `<div class="loading">${esc(aiName())} ordnet das Rezept … (10–40 Sekunden)</div>`;
+      try {
+        const { recipe } = await aiRequest('text', { text });
+        const r = normalize({ ...recipe, tags: recipe.tags || [] });
+        if (!r.source) r.source = (text.match(/https?:\/\/\S+/) || [''])[0];
+        showImportResults([r]);
+      } catch (err) { $('#importResults').innerHTML = ''; toast(err.message, true); }
+      e.target.disabled = false;
+    };
   }
   if (tab === 'file') {
     body.innerHTML = `<p class="hint" style="margin-top:0">Unterstützt: Sicherungen dieser App (.json), Rezeptdateien im schema.org-Format (.json), gespeicherte Webseiten (.html) und Textdateien (.txt, .md).</p>
@@ -1698,11 +1773,36 @@ function renderImport() {
 
 // ---------- Rezept vom Foto (Claude liest Kochbuchseite, Rezeptkarte, Screenshot) ----------
 
-const photoState = { images: [] };   // verkleinerte Fotos als data-URL
+// Steht im Textfeld nur ein Link (z. B. aus „Teilen“ bei Instagram), gibt es nichts zu lesen – erklären, was stattdessen geht
+function onlyLink(text) {
+  const t = String(text).trim();
+  if (!/^https?:\/\/\S+$/.test(t)) return false;
+  if (/instagram\.com|tiktok\.com|facebook\.com|fb\.watch|youtube\.com|youtu\.be|pinterest\./i.test(t))
+    toast('Das ist nur ein Link – der Rezepttext steckt nicht darin. Bitte die Beschreibung des Beitrags markieren und einfügen oder einen (langen) Screenshot unter „📷 Foto“ verwenden.', true);
+  else toast(LOCAL ? 'Das ist nur ein Link. Bitte den Rezepttext der Seite markieren, kopieren und hier einfügen.' : 'Das ist nur ein Link – dafür bitte den Reiter „Webseite“ nehmen.', true);
+  return true;
+}
+
+// Fotos für „Rezept vom Foto“: je Foto ein Vorschaubild und die Teile, die an die KI gehen
+const PHOTO_MAX_PARTS = 10;
+const photoState = { items: [] };   // { thumb, parts: [data-URLs], long }
+const photoPartCount = () => photoState.items.reduce((n, it) => n + it.parts.length, 0);
+
+async function addPhotoFiles(files) {
+  let skipped = 0;
+  for (const f of files) {
+    const room = PHOTO_MAX_PARTS - photoPartCount();
+    if (!f.type.startsWith('image/')) continue;
+    if (room < 1) { skipped++; continue; }
+    try { const p = await photoParts(f, room); photoState.items.push({ thumb: p.parts[0], ...p }); } catch (e) { toast(e.message, true); }
+  }
+  if (skipped) toast(`${skipped} Bild${skipped > 1 ? 'er' : ''} übersprungen – mehr passt nicht in eine Anfrage.`, true);
+}
 
 function renderPhotoImport(body) {
   const problem = state.status?.ai;
-  body.innerHTML = `<p class="hint" style="margin-top:0">Kochbuchseite, Zeitschrift, handgeschriebene Rezeptkarte oder Screenshot fotografieren – ${esc(aiName())} liest das Rezept ab und gliedert es in Titel, Zutaten und Schritte. Geht das Rezept über mehrere Seiten, einfach mehrere Fotos aufnehmen (bis zu 5).</p>
+  body.innerHTML = `<p class="hint" style="margin-top:0">Kochbuchseite, Zeitschrift, handgeschriebene Rezeptkarte oder Screenshot fotografieren – ${esc(aiName())} liest das Rezept ab und gliedert es in Titel, Zutaten und Schritte. Geht das Rezept über mehrere Seiten, einfach mehrere Fotos aufnehmen.</p>
+    <p class="hint"><b>Instagram &amp; Co.:</b> Beschreibung mit „mehr“ aufklappen und einen <b>langen Screenshot</b> machen (Android: nach dem Screenshot „Mehr erfassen“ bzw. „Scroll-Aufnahme“). Lange Bilder werden automatisch in Abschnitte zerlegt, damit die Schrift lesbar bleibt.</p>
     ${problem ? `<p class="status-bad">${esc(problem)}${LOCAL ? ' <a href="#/settings">Einrichten →</a>' : ''}</p>` : ''}
     <div class="img-grid" id="photoGrid"></div>
     <input type="file" id="photoCam" accept="image/*" capture="environment" hidden>
@@ -1712,39 +1812,79 @@ function renderPhotoImport(body) {
     <div class="btn-row"><button class="btn primary" id="photoGo" ${problem ? 'disabled' : ''}>✨ Rezept erkennen</button></div>
     <p class="hint">Dauert meist 20–60 Sekunden${LOCAL ? '' : ' und kostet je nach Fotoanzahl wenige Cent. Funktioniert nur zu Hause (über das NAS)'}. Tipp: Seite gerade, formatfüllend und hell fotografieren.</p>`;
   const draw = () => {
-    $('#photoGrid').innerHTML = photoState.images.map((d, i) => `<div class="img-item"><img src="${d}" alt=""><div class="ctl"><span>Seite ${i + 1}</span><button type="button" data-del="${i}">Entfernen</button></div></div>`).join('') +
-      (photoState.images.length < 5 ? `<button type="button" class="img-add" id="photoCamBtn">📷<br>Foto aufnehmen</button><button type="button" class="img-add" id="photoPickBtn">${icon('image')}<br>Aus Galerie</button>` : '');
+    $('#photoGrid').innerHTML = photoState.items.map((it, i) => `<div class="img-item"><img src="${it.thumb}" alt=""><div class="ctl"><span>${it.long ? `Langes Bild · ${it.parts.length} Teile` : `Bild ${i + 1}`}</span><button type="button" data-del="${i}">Entfernen</button></div></div>`).join('') +
+      (photoPartCount() < PHOTO_MAX_PARTS ? `<button type="button" class="img-add" id="photoCamBtn">📷<br>Foto aufnehmen</button><button type="button" class="img-add" id="photoPickBtn">${icon('image')}<br>Aus Galerie</button>` : '');
   };
   draw();
-  const add = async files => {
-    for (const f of files) {
-      if (!f.type.startsWith('image/') || photoState.images.length >= 5) continue;
-      try { photoState.images.push(await resizeImage(f, 2000, .85)); } catch (e) { toast(e.message, true); }
-    }
-    draw();
-  };
   $('#photoGrid').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.id === 'photoCamBtn') $('#photoCam').click();
     if (b.id === 'photoPickBtn') $('#photoPick').click();
-    if (b.dataset.del) { photoState.images.splice(+b.dataset.del, 1); draw(); }
+    if (b.dataset.del) { photoState.items.splice(+b.dataset.del, 1); draw(); }
   };
-  $('#photoCam').onchange = $('#photoPick').onchange = e => { add([...e.target.files]); e.target.value = ''; };
+  $('#photoCam').onchange = $('#photoPick').onchange = async e => {
+    const files = [...e.target.files]; e.target.value = '';
+    await addPhotoFiles(files); draw();
+  };
   $('#photoGo').onclick = async e => {
-    if (!photoState.images.length) return toast('Bitte zuerst ein Foto aufnehmen oder auswählen', true);
+    if (!photoState.items.length) return toast('Bitte zuerst ein Foto aufnehmen oder auswählen', true);
     e.target.disabled = true;
     $('#importResults').innerHTML = `<div class="loading">${esc(aiName())} liest das Rezept … (20–60 Sekunden)</div>`;
     try {
-      const { recipe } = await aiRequest('photo', { images: photoState.images, hint: $('#photoHint').value });
+      const images = photoState.items.flatMap(it => it.parts);
+      const { recipe } = await aiRequest('photo', { images, hint: $('#photoHint').value, tiles: photoState.items.some(it => it.long) });
       const r = normalize({ ...recipe, tags: recipe.tags || [] });
       if (!r.source) r.source = 'Foto';
-      if ($('#photoKeep').checked) r._imageData = [photoState.images[0]];
-      photoState.images = [];
+      if ($('#photoKeep').checked) r._imageData = [images[0]];
+      photoState.items = [];
       showImportResults([r]);
       draw();
     } catch (err) { $('#importResults').innerHTML = ''; toast(err.message, true); }
     e.target.disabled = false;
   };
+}
+
+// Von Android „Teilen → Rezeptsammlung“: Der Service Worker hat Bilder/Text abgelegt (sw.js, receiveShare)
+let receivingShare = false;
+async function receiveShared() {
+  if (receivingShare) return;
+  receivingShare = true;
+  try { await takeShared(); } finally { receivingShare = false; }
+}
+async function takeShared() {
+  app.innerHTML = '<div class="loading">Geteilter Inhalt wird übernommen …</div>';
+  let meta = null;
+  const files = [];
+  try {
+    const c = await caches.open('rezepte-share');
+    const m = await c.match('share/meta');
+    if (m) {
+      meta = await m.json();
+      for (let i = 0; i < (meta.files || 0); i++) {
+        const r = await c.match(`share/file-${i}`);
+        if (r) { const b = await r.blob(); files.push(new File([b], `geteilt-${i + 1}`, { type: b.type || 'image/jpeg' })); }
+      }
+    }
+    for (const k of await c.keys()) await c.delete(k);   // nur einmal übernehmen
+  } catch { /* unten: nichts angekommen */ }
+
+  const text = meta ? [meta.text, meta.url && !String(meta.text).includes(meta.url) ? meta.url : ''].map(s => String(s || '').trim()).filter(Boolean).join('\n\n') : '';
+  if (files.length) {
+    photoState.items = [];
+    await addPhotoFiles(files);
+    state.importTab = 'photo';
+  } else if (text) {
+    state.sharedText = text;
+    state.importTab = 'text';
+  }
+  state.importResults = [];
+  history.replaceState(null, '', '#/import/' + state.importTab);   // Neuladen soll nicht erneut „abholen“
+  currentHash = location.hash;
+  renderImport();
+  if (!meta) toast('Es ist nichts angekommen – bitte erneut teilen.', true);
+  else if (files.length) toast(`${files.length} Bild${files.length > 1 ? 'er' : ''} übernommen – jetzt „✨ Rezept erkennen“ tippen`);
+  else if (/^https?:\/\/\S+$/.test(text)) onlyLink(text);
+  else if (text) toast(`Text übernommen – jetzt „✨ Mit ${aiName()} ordnen“ oder „Rezept erkennen“ tippen`);
 }
 
 function showImportResults(list) {
@@ -1883,7 +2023,17 @@ const AI_SYSTEM_PHOTO = 'Du überträgst Rezepte von Fotos (Kochbuchseiten, hand
   + 'lange Absätze in einzelne Arbeitsschritte aufteilen und fremdsprachige Rezepte ins Deutsche übersetzen. '
   + 'Unleserliche Stellen mit [?] kennzeichnen. Fehlende Angaben (Portionen, Zeiten, Schwierigkeit, Kategorie, Stichworte) sinnvoll schätzen. '
   + 'Steht ein Rezept auf mehreren Bildern, füge es zu einem Rezept zusammen. Sind mehrere Rezepte zu sehen, nimm das vollständigste bzw. das, auf das der Hinweis des Nutzers passt. '
-  + 'Unter "notes" gehören Tipps und Varianten aus der Vorlage; ergänze dort keine eigenen.';
+  + 'Unter "notes" gehören Tipps und Varianten aus der Vorlage; ergänze dort keine eigenen. '
+  + 'Bei Screenshots aus sozialen Netzwerken (Instagram, TikTok, Facebook …) nur das Rezept übernehmen: Benutzernamen, Hashtags, Emojis, Kommentare, Werbung und Aufrufe wie „Speichern nicht vergessen“ weglassen.';
+const AI_SYSTEM_TEXT = 'Du überträgst Rezepte aus unformatiertem Text (z. B. Beschreibungen von Instagram-, TikTok- oder Facebook-Beiträgen, Chatnachrichten, E-Mails, kopierten Webseiten) in eine private deutsche Rezeptsammlung. '
+  + 'Gib das Rezept so originalgetreu wie möglich wieder: Mengen, Zutaten, Reihenfolge und Arbeitsschritte nicht verändern und nichts erfinden. '
+  + 'Erlaubt sind nur: Abkürzungen ausschreiben, Zutaten im Format "Menge Einheit Zutat" schreiben, im Fließtext versteckte Zutaten und Schritte herauslösen, '
+  + 'lange Absätze in einzelne Arbeitsschritte aufteilen und fremdsprachige Rezepte ins Deutsche übersetzen (amerikanische Maße wie cups zusätzlich in g/ml umrechnen). '
+  + 'Weglassen: Emojis, Hashtags, Benutzernamen, Werbung, Rabattcodes, Aufrufe wie „Folgen“, „Speichern nicht vergessen“ oder „Link in Bio“. '
+  + 'Fehlende Angaben (Portionen, Zeiten, Schwierigkeit, Kategorie, Stichworte) sinnvoll schätzen; fehlende Mengen nicht erfinden, sondern die Zutat ohne Menge aufführen. '
+  + 'Sind mehrere Rezepte enthalten, nimm das vollständigste. Unter "notes" gehören Tipps und Varianten aus der Vorlage; ergänze dort keine eigenen. '
+  + 'Unter "source" gehört der Urheber, falls erkennbar (z. B. "@kanalname auf Instagram") – sonst leer.';
+const AI_TILES_NOTE = '\nEinige Bilder sind aufeinanderfolgende, sich leicht überlappende Abschnitte eines langen Bildschirmfotos. Setze sie in Reihenfolge zusammen und übernimm doppelt sichtbare Zeilen nur einmal.';
 
 // Gleicher Inhalt wie ai_recipe() in ai.php
 function aiRecipePrompt(f) {
@@ -2005,12 +2155,19 @@ async function aiListModels(provider, key) {
 
 // Einheitlicher Einstieg: mit NAS über den Server (Claude), ohne Server direkt beim gewählten Anbieter
 async function aiRequest(kind, body) {
-  if (!LOCAL) return api(kind === 'photo' ? 'ai_photo' : 'ai_recipe', { body });
+  if (!LOCAL) return api({ photo: 'ai_photo', text: 'ai_text' }[kind] || 'ai_recipe', { body });
   if (kind === 'photo') {
+    const imgs = body.images.slice(0, PHOTO_MAX_PARTS);
     const recipe = await aiDirect(AI_SYSTEM_PHOTO,
-      `Bitte übertrage das Rezept von ${body.images.length > 1 ? `diesen ${body.images.length} Bildern` : 'diesem Bild'}.` + (body.hint ? '\nHinweis: ' + String(body.hint).slice(0, 300) : ''),
-      body.images.slice(0, 5), aiSchema(true));
+      `Bitte übertrage das Rezept von ${imgs.length > 1 ? `diesen ${imgs.length} Bildern` : 'diesem Bild'}.` + (body.tiles ? AI_TILES_NOTE : '') + (body.hint ? '\nHinweis: ' + String(body.hint).slice(0, 300) : ''),
+      imgs, aiSchema(true));
     if (recipe.found === false || !String(recipe.title || '').trim()) throw new Error('Auf dem Foto wurde kein Rezept erkannt. Tipp: Seite gerade und gut beleuchtet fotografieren.');
+    delete recipe.found;
+    return { recipe };
+  }
+  if (kind === 'text') {
+    const recipe = await aiDirect(AI_SYSTEM_TEXT, 'Bitte übertrage das Rezept aus diesem Text:\n\n' + String(body.text).slice(0, 20000), [], aiSchema(true));
+    if (recipe.found === false || !String(recipe.title || '').trim()) throw new Error('In diesem Text wurde kein Rezept gefunden.');
     delete recipe.found;
     return { recipe };
   }
